@@ -33,9 +33,14 @@ class DeviceBridge(
     private val sensorManager = context.getSystemService(Context.SENSOR_SERVICE) as SensorManager
     private val rotationSensor: Sensor? =
         sensorManager.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)
+    // Gyroscope + accelerometer only (no compass): immune to metal, but its north is arbitrary
+    private val gameSensor: Sensor? =
+        sensorManager.getDefaultSensor(Sensor.TYPE_GAME_ROTATION_VECTOR)
     private val magSensor: Sensor? = sensorManager.getDefaultSensor(Sensor.TYPE_MAGNETIC_FIELD)
     private val rot = FloatArray(9)
+    private val gameRot = FloatArray(9)
 
+    // Compass-based orientation
     @Volatile private var rotCopy = FloatArray(9)
     @Volatile private var haveRot = false
     @Volatile private var azimuth = Double.NaN
@@ -43,28 +48,59 @@ class DeviceBridge(
     @Volatile private var magAccuracy = -1
     @Volatile private var headingAccuracyDeg = Double.NaN
 
+    // Gyro-based orientation, and the heading lock that ties it to the compass
+    @Volatile private var gameCopy = FloatArray(9)
+    @Volatile private var haveGame = false
+    @Volatile private var gameAz = Double.NaN
+    @Volatile private var gameEl = Double.NaN
+    @Volatile private var locked = false
+    @Volatile private var lockOffsetDeg = 0.0
+    @Volatile private var lockTimeMs = 0L
+
     fun start() {
         rotationSensor?.let { sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME) }
+        gameSensor?.let { sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME) }
         magSensor?.let { sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_UI) }
     }
 
-    fun stop() = sensorManager.unregisterListener(this)
+    fun stop() {
+        sensorManager.unregisterListener(this)
+        // The gyro reference restarts when the sensor restarts, so a lock cannot survive leaving the app
+        locked = false
+        haveGame = false
+    }
 
-    override fun onSensorChanged(event: SensorEvent) {
-        if (event.sensor.type != Sensor.TYPE_ROTATION_VECTOR) return
-        SensorManager.getRotationMatrixFromVector(rot, event.values)
-        rotCopy = rot.copyOf(); haveRot = true
-        // rot maps device axes to world (x = East, y = North, z = Up).
-        // The back camera looks along the device's -Z axis.
-        val east = -rot[2].toDouble()
-        val north = -rot[5].toDouble()
-        val up = (-rot[8].toDouble()).coerceIn(-1.0, 1.0)
+    /** Back-camera direction (-Z axis) from a device->world rotation matrix: (azimuth, elevation). */
+    private fun cameraAzEl(r: FloatArray): Pair<Double, Double> {
+        val east = -r[2].toDouble()
+        val north = -r[5].toDouble()
+        val up = (-r[8].toDouble()).coerceIn(-1.0, 1.0)
         var az = Math.toDegrees(atan2(east, north))
         if (az < 0) az += 360.0
-        azimuth = az
-        elevation = Math.toDegrees(asin(up))
-        if (event.values.size > 4 && event.values[4] >= 0f) {
-            headingAccuracyDeg = Math.toDegrees(event.values[4].toDouble())
+        return az to Math.toDegrees(asin(up))
+    }
+
+    private fun wrap360(a: Double): Double = ((a % 360.0) + 360.0) % 360.0
+
+    override fun onSensorChanged(event: SensorEvent) {
+        when (event.sensor.type) {
+            Sensor.TYPE_ROTATION_VECTOR -> {
+                SensorManager.getRotationMatrixFromVector(rot, event.values)
+                rotCopy = rot.copyOf(); haveRot = true
+                val (az, el) = cameraAzEl(rot)
+                azimuth = az
+                elevation = el
+                if (event.values.size > 4 && event.values[4] >= 0f) {
+                    headingAccuracyDeg = Math.toDegrees(event.values[4].toDouble())
+                }
+            }
+            Sensor.TYPE_GAME_ROTATION_VECTOR -> {
+                SensorManager.getRotationMatrixFromVector(gameRot, event.values)
+                gameCopy = gameRot.copyOf(); haveGame = true
+                val (az, el) = cameraAzEl(gameRot)
+                gameAz = az
+                gameEl = el
+            }
         }
     }
 
@@ -73,15 +109,53 @@ class DeviceBridge(
     }
 
     @JavascriptInterface
+    fun canLockHeading(): Boolean = gameSensor != null
+
+    /**
+     * Lock heading: from now on the heading comes from the gyroscope, aligned once to the
+     * current compass heading. Metal near the antenna can no longer disturb it.
+     * Returns false if the sensors are not ready.
+     */
+    @JavascriptInterface
+    fun lockHeading(on: Boolean): Boolean {
+        if (!on) { locked = false; return true }
+        if (!haveGame || azimuth.isNaN() || gameAz.isNaN()) return false
+        lockOffsetDeg = wrap360(azimuth - gameAz)
+        lockTimeMs = System.currentTimeMillis()
+        locked = true
+        return true
+    }
+
+    @JavascriptInterface
     fun getOrientation(): String {
         val o = JSONObject()
-        o.put("az", if (azimuth.isNaN()) JSONObject.NULL else azimuth)
-        o.put("el", if (elevation.isNaN()) JSONObject.NULL else elevation)
+        if (locked && haveGame) {
+            // Rotate the gyro's world frame about the vertical so its north matches the locked compass north
+            val t = Math.toRadians(lockOffsetDeg)
+            val c = kotlin.math.cos(t).toFloat()
+            val sn = kotlin.math.sin(t).toFloat()
+            val g = gameCopy
+            val r = floatArrayOf(
+                c * g[0] + sn * g[3], c * g[1] + sn * g[4], c * g[2] + sn * g[5],
+                -sn * g[0] + c * g[3], -sn * g[1] + c * g[4], -sn * g[2] + c * g[5],
+                g[6], g[7], g[8]
+            )
+            val (az, el) = cameraAzEl(r)
+            o.put("az", az)
+            o.put("el", el)
+            o.put("R", org.json.JSONArray(r.map { it.toDouble() }))
+            o.put("locked", true)
+            o.put("lockAgeS", (System.currentTimeMillis() - lockTimeMs) / 1000.0)
+        } else {
+            o.put("az", if (azimuth.isNaN()) JSONObject.NULL else azimuth)
+            o.put("el", if (elevation.isNaN()) JSONObject.NULL else elevation)
+            // Full device->world rotation (row-major; world x = East, y = magnetic North, z = Up),
+            // used to project the target into the camera image for any phone orientation.
+            if (haveRot) o.put("R", org.json.JSONArray(rotCopy.map { it.toDouble() }))
+            o.put("locked", false)
+        }
         o.put("acc", magAccuracy)
         o.put("hacc", if (headingAccuracyDeg.isNaN()) JSONObject.NULL else headingAccuracyDeg)
-        // Full device->world rotation (row-major; world x = East, y = magnetic North, z = Up),
-        // used to project the target into the camera image for any phone orientation.
-        if (haveRot) o.put("R", org.json.JSONArray(rotCopy.map { it.toDouble() }))
         return o.toString()
     }
 
