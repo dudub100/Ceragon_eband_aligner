@@ -279,6 +279,8 @@ body.demo .demo-tag { display: inline-block; }
       <div class="kv"><span class="k">Declination in use</span><span class="v" id="declNow">--</span></div>
       <div class="kv"><span class="k">Compass status</span><span class="v" id="compassStatus">--</span></div>
       <div class="hint">If accuracy is low, move the phone in a figure-8 pattern. Remove cases with magnets or metal.</div>
+      <button class="btn" id="pLockBtn">Lock heading</button>
+      <div class="hint"><b>Lock heading</b> protects the heading from metal near the antenna: calibrate a few meters away from the mast (figure-8 until “High”), tap Lock, then mount the phone. The heading is then held by the gyroscope. It can drift slowly, so re-lock after about 10 minutes. Leaving the app releases the lock.</div>
     </div>
     <div class="card">
       <h3>Fine Alignment</h3>
@@ -321,12 +323,13 @@ body.demo .demo-tag { display: inline-block; }
       <div class="kv"><span class="k">Camera</span><span class="v" id="cCamera">-- / --</span></div>
       <div class="kv"><span class="k">Az Offset</span><span class="v" id="cAzOff">--</span></div>
       <div class="kv"><span class="k">El Offset</span><span class="v" id="cElOff">--</span></div>
-      <div class="cal"><span id="calGood" class="off">Calibrated</span><span id="calBad" class="off">Low Accuracy</span></div>
+      <div class="cal"><span id="calGood" class="off">Calibrated</span><span id="calBad" class="off">Low Accuracy</span><span id="calLock" style="display:none;"></span></div>
       <div class="coarse-rsl-label">Current RSL<span class="demo-tag">DEMO</span></div>
       <div class="coarse-rsl" id="cRsl">--</div>
       <button class="cbtn blue" data-go="home">Done</button>
       <div class="zero-box" id="cZeroBox">Zero Azimuth: --<br>Zero Elevation: --</div>
       <button class="cbtn light" id="cZeroBtn">Zero</button>
+      <button class="cbtn light" id="cLockBtn">Lock heading</button>
       <button class="cbtn light" data-go="fine">Fine Alignment</button>
     </div>
   </section>
@@ -404,6 +407,7 @@ body.demo .demo-tag { display: inline-block; }
       <div class="field"><label>Poll interval (ms)</label><input id="setPollMs" type="number" min="100" step="100"></div>
       <button class="btn primary" id="saveSettingsBtn">Save</button>
       <button class="btn" id="testRslBtn">Test RSL read</button>
+      <button class="btn" id="diagBtn">Run connection test</button>
       <button class="btn soft" id="restoreDefaultsBtn">Restore default connection settings</button>
       <div class="hint">Defaults: 192.168.200.66 · HTTPS with self-signed certificate · admin / admin · RSL table path and column of the radio · poll every 200 ms.</div>
     </div>
@@ -617,6 +621,7 @@ body.demo .demo-tag { display: inline-block; }
         let allVideoDevices = [];
         let showTracking = false;                  // draw tracking dots (Fine Alignment page only)
         let liteActive = false;                    // lighter tracking for slow phones
+        let rejectedJumps = 0;                     // false matches rejected by the plausibility check
         roiToggle.addEventListener('change', () => { resetTracking = true; });
         roiSizeSlider.addEventListener('input', () => { resetTracking = true; });
         async function requestWakeLock() {
@@ -888,6 +893,8 @@ body.demo .demo-tag { display: inline-block; }
             const FPS = 30;
             const MAX_KEYS = 30;
             const MIN_INLIERS = 12;
+            const MAX_RATE = 15;          // deg/s – faster "movement" is treated as a false match
+            let lastGoodT = 0;
             let consecutiveErrors = 0;
 
             let keyframes = [];   // { gray, pts, n, az, el, guess: Float32Array }
@@ -1032,7 +1039,7 @@ body.demo .demo-tag { display: inline-block; }
                     }
 
                     ensureSize();
-                    if (resetTracking) { clearMap(); resetTracking = false; }
+                    if (resetTracking) { clearMap(); resetTracking = false; lastGoodT = 0; }
 
                     grab();
 
@@ -1054,11 +1061,22 @@ body.demo .demo-tag { display: inline-block; }
                     if (!key) key = makeKeyframe(maskMat);
 
                     let m = key ? measure(key, key.guess, tmp) : null;
+
+                    // Plausibility check: an antenna is steered slowly. A measurement that jumps
+                    // faster than MAX_RATE (deg/s) is a false match (repetitive texture, glare, blur):
+                    // reject it, keep the last good angle, and re-anchor tracking from there.
+                    const dt = lastGoodT ? Math.min(0.5, (tStart - lastGoodT) / 1000) : 0.033;
+                    const maxStep = Math.max(0.3, MAX_RATE * dt);
+                    if (m && (Math.abs(m.az - optAzimuth) > maxStep || Math.abs(m.el - optElevation) > maxStep)) {
+                        m = null;
+                        rejectedJumps++;
+                    }
+
                     const maxShift = 0.3 * Math.min(w, h);
                     const needSwitch = !m || m.inliers < MIN_INLIERS * 2
                         || Math.abs(m.shiftX) > maxShift || Math.abs(m.shiftY) > maxShift;
 
-                    if (m) { optAzimuth = m.az; optElevation = m.el; key.guess = m.guess; }
+                    if (m) { optAzimuth = m.az; optElevation = m.el; key.guess = m.guess; lastGoodT = tStart; }
 
                     if (needSwitch) {
                         // 1) Try stored keyframes near the current angle (repeatable re-use)
@@ -1073,7 +1091,9 @@ body.demo .demo-tag { display: inline-block; }
                         let switched = false;
                         for (const { c } of cands) {
                             const m2 = measure(c, predictedGuess(c), tmp);
-                            if (m2 && m2.inliers >= MIN_INLIERS * 2) {
+                            // Re-using a stored keyframe may only correct small drift, never jump
+                            if (m2 && m2.inliers >= MIN_INLIERS * 2
+                                && Math.abs(m2.az - optAzimuth) < 1.0 && Math.abs(m2.el - optElevation) < 1.0) {
                                 key = c; key.guess = m2.guess; m = m2;
                                 optAzimuth = m2.az; optElevation = m2.el;
                                 switched = true;
@@ -1224,7 +1244,7 @@ body.demo .demo-tag { display: inline-block; }
         // ===================== PHONE ORIENTATION (native sensors) =====================
         // DeviceBridge.getOrientation() returns the direction the BACK CAMERA points:
         // az = degrees from magnetic north, el = degrees above horizon (any phone orientation).
-        const ori = { az: NaN, el: NaN, acc: -1, hacc: NaN, sx: 0, sy: 0, init: false, R: null };
+        const ori = { az: NaN, el: NaN, acc: -1, hacc: NaN, sx: 0, sy: 0, init: false, R: null, locked: false, lockAge: 0 };
         function pollOrientation() {
             if (!hasDevice) return;
             let o;
@@ -1239,13 +1259,21 @@ body.demo .demo-tag { display: inline-block; }
                 if (!ori.R) ori.R = o.R.slice();
                 else for (let i = 0; i < 9; i++) ori.R[i] += a * (o.R[i] - ori.R[i]);
             }
+            ori.locked = !!o.locked;
+            ori.lockAge = isNum(o.lockAgeS) ? o.lockAgeS : 0;
             ori.acc = isNum(o.acc) ? o.acc : -1;
             ori.hacc = isNum(o.hacc) ? o.hacc : NaN;
         }
         const camAz = () => isNum(ori.az) ? wrap360(ori.az + declCache) : NaN;
         const camEl = () => isNum(ori.el) ? ori.el - P.tiltOffset : NaN;
-        const isCalibrated = () => ori.acc >= 3 || (isNum(ori.hacc) && ori.hacc <= 5);
+        const isCalibrated = () => ori.locked || ori.acc >= 3 || (isNum(ori.hacc) && ori.hacc <= 5);
+        const LOCK_WARN_S = 600;   // after 10 min the gyro may have drifted: suggest re-locking
+        function lockAgeText() {
+            const s = Math.round(ori.lockAge), m = Math.floor(s / 60);
+            return m ? `${m} min ${s % 60} s` : `${s} s`;
+        }
         function compassText() {
+            if (ori.locked) return `Locked on gyro ${lockAgeText()} ago` + (ori.lockAge > LOCK_WARN_S ? ' – re-lock recommended' : '');
             const names = { 3: 'High (calibrated)', 2: 'Medium', 1: 'Low – do figure-8', 0: 'Unreliable – do figure-8' };
             let t = names[ori.acc] || (hasDevice ? 'Waiting for sensor…' : 'Not available');
             if (isNum(ori.hacc)) t += ` (±${ori.hacc.toFixed(0)}°)`;
@@ -1382,8 +1410,29 @@ body.demo .demo-tag { display: inline-block; }
         function updateParamsLive() {
             $('rawElNow').innerText = fmtDeg(ori.el);
             $('compassStatus').innerText = compassText();
+            updateLockButtons();
             $('declNow').innerText = (declCache >= 0 ? '+' : '') + declCache.toFixed(2) + '°';
         }
+
+        // ===================== HEADING LOCK =====================
+        // Compass heading taken once (away from metal), then held by the gyroscope.
+        function toggleHeadingLock() {
+            if (!hasDevice || !window.DeviceBridge.lockHeading) { toast('Not available on this phone'); return; }
+            if (ori.locked) { window.DeviceBridge.lockHeading(false); toast('Heading unlocked – compass in use'); return; }
+            if (window.DeviceBridge.canLockHeading && !window.DeviceBridge.canLockHeading()) { toast('This phone has no gyroscope for heading lock'); return; }
+            if (!(ori.acc >= 3 || (isNum(ori.hacc) && ori.hacc <= 5)) &&
+                !confirm('Compass accuracy is low.\n\nMove the phone in a figure-8 first, away from metal. Lock anyway?')) return;
+            if (window.DeviceBridge.lockHeading(true)) toast('Heading locked. Metal no longer affects it.');
+            else toast('Sensors not ready – try again in a moment');
+        }
+        function updateLockButtons() {
+            const t = ori.locked ? 'Unlock heading' : 'Lock heading';
+            $('cLockBtn').innerText = t; $('pLockBtn').innerText = t;
+            const warn = ori.locked && ori.lockAge > LOCK_WARN_S;
+            $('cLockBtn').style.background = ori.locked ? (warn ? '#ffd9a8' : '#cfe8ff') : '';
+        }
+        $('cLockBtn').addEventListener('click', toggleHeadingLock);
+        $('pLockBtn').addEventListener('click', toggleHeadingLock);
 
         // ===================== COARSE ALIGNMENT =====================
         function offColor(v) { const a = Math.abs(v); return a <= 1 ? '#2ecc71' : a <= 3 ? '#f5a623' : '#ff4d4d'; }
@@ -1402,9 +1451,20 @@ body.demo .demo-tag { display: inline-block; }
             } else {
                 $('cAzOff').innerText = '--'; $('cElOff').innerText = '--';
             }
-            const cal = isCalibrated();
-            $('calGood').className = cal ? 'on-good' : 'off';
-            $('calBad').className = cal ? 'off' : 'on-bad';
+            if (ori.locked) {
+                const warn = ori.lockAge > LOCK_WARN_S;
+                $('calGood').style.display = 'none'; $('calBad').style.display = 'none';
+                $('calLock').style.display = '';
+                $('calLock').style.color = warn ? '#ffb74d' : '#4fc3f7';
+                $('calLock').innerText = `Heading locked ${lockAgeText()}` + (warn ? ' – re-lock' : '');
+            } else {
+                const cal = isCalibrated();
+                $('calLock').style.display = 'none';
+                $('calGood').style.display = ''; $('calBad').style.display = '';
+                $('calGood').className = cal ? 'on-good' : 'off';
+                $('calBad').className = cal ? 'off' : 'on-bad';
+            }
+            updateLockButtons();
         }
         // Screen rotation relative to the phone's natural (portrait) orientation
         function screenAngle() {
@@ -1682,7 +1742,7 @@ body.demo .demo-tag { display: inline-block; }
             if (now - lastTrackUi < 250) return;
             lastTrackUi = now;
             if (page === 'fine') {
-                $('trackInfo').innerText = `${fpsVal.toFixed(0)} fps · ${procEma.toFixed(0)} ms/frame · ${liteActive ? 'Lighter' : 'Full'} tracking · ${inliers} points · ${kf} keyframes · FOV ${baseLongEdgeFOV}°` +
+                $('trackInfo').innerText = `${fpsVal.toFixed(0)} fps · ${procEma.toFixed(0)} ms/frame · ${liteActive ? 'Lighter' : 'Full'} tracking · ${inliers} points · ${kf} keyframes · ${rejectedJumps} jumps rejected · FOV ${baseLongEdgeFOV}°` +
                     (isNum(P.zeroAz) ? ` · abs ≈ ${wrap360(P.zeroAz + optAzimuth).toFixed(1)}° / ${(P.zeroEl + optElevation).toFixed(1)}°` : '');
             }
         }
@@ -1758,6 +1818,16 @@ body.demo .demo-tag { display: inline-block; }
         const RADIO_DEFAULTS = { ip: '192.168.200.66', port: '', https: 'true', trustAll: 'true', user: 'admin', pass: 'admin',
             rslPath: '/tables/rf-rsl-status-table?deviceId=0&columns=rf-rsl-status-rsl', jsonPath: 'data.0.values.0.0',
             rslColumn: 'rf-rsl-status-rsl', pollMs: '200' };
+        $('diagBtn').addEventListener('click', () => {
+            if (!hasBridge || !window.RadioBridge.diagnose) { toast('Available in the Android app only'); return; }
+            readSettingsForm();
+            $('consoleOut').innerText = 'Testing the connection to the radio… (about 10 s)';
+            $('consoleOut').scrollIntoView({ behavior: 'smooth', block: 'center' });
+            const id = 'd' + (++callSeq);
+            pendingCalls[id] = { resolve: r => { $('consoleOut').innerText = r.body; }, reject: e => { $('consoleOut').innerText = 'Failed: ' + e.message; } };
+            window.RadioBridge.diagnose(id);
+            setTimeout(() => { if (pendingCalls[id]) { delete pendingCalls[id]; $('consoleOut').innerText = 'Connection test timed out.'; } }, 60000);
+        });
         $('restoreDefaultsBtn').addEventListener('click', () => {
             if (!confirm('Restore the default radio connection settings?')) return;
             radioSettings = Object.assign({}, radioSettings, RADIO_DEFAULTS);
@@ -1855,7 +1925,7 @@ body.demo .demo-tag { display: inline-block; }
         }
 
         // ===================== BUILD INFO =====================
-        const APP_BUILD = '2026-11-23';
+        const APP_BUILD = '2026-11-25';
         (() => {
             const m = /Chrome\/([\d.]+)/.exec(navigator.userAgent);
             $('buildInfo').innerText = `App build ${APP_BUILD} · WebView ${m ? m[1] : 'unknown'}`;
