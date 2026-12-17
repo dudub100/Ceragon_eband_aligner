@@ -139,6 +139,11 @@ body.demo .demo-tag { display: inline-block; }
 .seg button.on-live { border-color: #2e7d32; background: #e8f5e9; color: #2e7d32; }
 .seg button.on-demo { border-color: #e65100; background: #fff3e0; color: #e65100; }
 
+/* ---------- Default target RSL warning ---------- */
+.tgt-warn { display: none; margin-top: 6px; padding: 6px 8px; border-radius: 5px; background: #fff3e0; color: #b35c00;
+    border: 1px solid #ffcc80; font-size: 13px; font-weight: 600; cursor: pointer; }
+body.tgt-default .tgt-row, body.tgt-default #fReached { display: none; }
+
 /* ---------- Toast ---------- */
 #status { position: fixed; left: 50%; bottom: 18px; transform: translateX(-50%); background: rgba(20,30,45,.92); color: #fff;
     padding: 9px 14px; border-radius: 8px; font-size: 14px; z-index: 60; display: none; max-width: 90vw; text-align: center; }
@@ -197,7 +202,7 @@ body.demo .demo-tag { display: inline-block; }
       <div class="home-label">RSL (Received Signal Level)<span class="demo-tag">DEMO</span></div>
       <div class="home-val" id="homeRsl">--</div>
       <div class="gauge"><div class="mark" id="homeRslMark" style="left:0%"></div></div>
-      <div class="kv"><span class="k">Target RSL</span><span class="v" id="homeTarget">--</span></div>
+      <div class="kv tgt-row"><span class="k">Target RSL</span><span class="v" id="homeTarget">--</span></div>
       <div class="small-note" id="homeRslSource">Simulated</div>
     </div>
     <div class="hint" id="buildInfo" style="text-align:center; margin:4px 0 12px;"></div>
@@ -261,8 +266,8 @@ body.demo .demo-tag { display: inline-block; }
   <section class="page" id="page-params">
     <div class="card">
       <h3>Target</h3>
-      <div class="field"><label>Target RSL (dBm)</label><input id="targetRsl" type="number" step="0.5" inputmode="decimal"></div>
-      <div class="hint">Expected RSL from link planning. Shown as Reached / Not Reached.</div>
+      <div class="field"><label>Target RSL (dBm)</label><input id="targetRsl" type="number" step="0.5" inputmode="decimal" placeholder="Not set – e.g. -38"></div>
+      <div class="hint">Planned RSL from the link budget. Leave empty if unknown: the target is then not shown anywhere. Once set, Home and Fine Alignment show it with Reached / Not Reached.</div>
     </div>
     <div class="card">
       <h3>Elevation Tilt Compensation</h3>
@@ -349,7 +354,7 @@ body.demo .demo-tag { display: inline-block; }
         <div class="card">
           <div class="kv"><span class="k" id="fCurLabel">Current azimuth</span><span class="v" id="fCurAngle">0.0°</span></div>
           <div class="kv"><span class="k">Current RSL<span class="demo-tag">DEMO</span></span><span class="big" id="fRsl">--</span></div>
-          <div class="kv"><span class="k">Target RSL</span><span class="v" id="fTarget">--</span></div>
+          <div class="kv tgt-row"><span class="k">Target RSL</span><span class="v" id="fTarget">--</span></div>
           <div class="small-note" id="fReached" style="font-weight:700;">Not Reached</div>
           <div class="hint" id="rslStats"></div>
         </div>
@@ -377,6 +382,7 @@ body.demo .demo-tag { display: inline-block; }
         </div>
         <div class="card">
           <h3 style="margin-bottom:8px;">Tracking</h3>
+          <div class="field" style="margin-bottom:8px;"><label>Camera</label><select id="cameraSelectFine"></select></div>
           <div id="camHostFine"></div>
           <div class="hint" id="trackInfo">Camera starting…</div>
         </div>
@@ -678,18 +684,29 @@ body.demo .demo-tag { display: inline-block; }
             try {
                 let devices = await navigator.mediaDevices.enumerateDevices();
                 allVideoDevices = devices.filter(d => d.kind === 'videoinput');
-                let cameraSelect = $('cameraSelect');
-                allVideoDevices.forEach((device, index) => {
-                    let option = document.createElement('option');
-                    option.value = device.deviceId;
-                    option.text = device.label || `Camera ${index + 1}`;
-                    cameraSelect.appendChild(option);
+                // Camera list in Alignment Parameters and in the Fine Alignment tracking card
+                const selects = [$('cameraSelect'), $('cameraSelectFine')];
+                let backN = 0, frontN = 0;
+                const names = allVideoDevices.map((device, index) => {
+                    const l = (device.label || '').toLowerCase();
+                    if (l.includes('back')) return `Back camera ${++backN}` + (device.label ? ` (${device.label.split(',')[0]})` : '');
+                    if (l.includes('front')) return `Front camera ${++frontN}`;
+                    return device.label || `Camera ${index + 1}`;
                 });
-                cameraSelect.onchange = () => startCamera(cameraSelect.value);
+                for (const sel of selects) {
+                    sel.innerHTML = '';
+                    allVideoDevices.forEach((device, index) => {
+                        const option = document.createElement('option');
+                        option.value = device.deviceId;
+                        option.text = names[index];
+                        sel.appendChild(option);
+                    });
+                    sel.onchange = () => startCamera(sel.value);
+                }
                 if (allVideoDevices.length > 0) {
-                    let backCamera = allVideoDevices.find(d => d.label.toLowerCase().includes('back'));
-                    let defaultDevice = backCamera || allVideoDevices[0];
-                    cameraSelect.value = defaultDevice.deviceId;
+                    const saved = lsGet('camId', '');
+                    const backCamera = allVideoDevices.find(d => d.label.toLowerCase().includes('back'));
+                    const defaultDevice = allVideoDevices.find(d => d.deviceId === saved) || backCamera || allVideoDevices[0];
                     startCamera(defaultDevice.deviceId);
                 }
             } catch (err) { showStatus("Error: " + err); }
@@ -746,6 +763,8 @@ body.demo .demo-tag { display: inline-block; }
             isCameraSwitching = true;
             const myGen = ++camGen;
             currentDeviceId = deviceId;
+            for (const sel of [$('cameraSelect'), $('cameraSelectFine')]) sel.value = deviceId;
+            lsSet('camId', deviceId);   // remember the chosen lens next time
 
             // Fully release the previous camera before opening the next (Samsung needs this)
             if (currentStream) {
@@ -851,7 +870,13 @@ body.demo .demo-tag { display: inline-block; }
         const angleHistory = [];
         function recordAngle() {
             angleHistory.push({ t: performance.now(), az: optAzimuth, el: optElevation });
-            if (angleHistory.length > 6000) angleHistory.shift();
+            if (angleHistory.length > 36000) {          // ~20 min at 30 fps
+                // Readings whose angle history is about to be dropped keep their angle and direction
+                // (computed with the current delay), so old points never jump or collapse.
+                const cutoff = angleHistory[1000].t + 3000;
+                if (typeof freezeOldSamples === 'function') freezeOldSamples(cutoff);
+                angleHistory.splice(0, 1000);
+            }
         }
         function angleAt(t) {
             const n = angleHistory.length;
@@ -1300,7 +1325,7 @@ body.demo .demo-tag { display: inline-block; }
             showTracking = p === 'fine';
             setTitle();
             placeCamera();
-            if (p === 'coarse' || p === 'fine') ensureCamera();
+            if (p === 'coarse' || p === 'fine' || p === 'params') ensureCamera();   // params: fills the camera list
             if (p === 'location') renderLocation();
             if (p === 'params') renderParams();
             if (p === 'fine') { updateFineLabels(); rebuildChart(); updateFineStats(); }
@@ -1389,7 +1414,7 @@ body.demo .demo-tag { display: inline-block; }
 
         // ===================== PARAMETERS PAGE =====================
         function renderParams() {
-            $('targetRsl').value = P.targetRsl;
+            $('targetRsl').value = lsGet('targetRslSet', '0') === '1' ? P.targetRsl : '';
             $('tiltOffset').value = P.tiltOffset;
             $('declMode').value = P.declMode;
             $('declManual').value = P.declManual;
@@ -1397,7 +1422,18 @@ body.demo .demo-tag { display: inline-block; }
             $('sweepDrop').value = P.sweepDrop;
             $('setRslDelay').value = rslDelayMs;
         }
-        $('targetRsl').addEventListener('change', () => { P.targetRsl = numOr($('targetRsl').value, -30); saveP('targetRsl'); updateRslViews(); });
+        $('targetRsl').addEventListener('change', () => {
+            const raw = $('targetRsl').value.trim();
+            if (raw === '' || !isNum(parseFloat(raw))) { lsSet('targetRslSet', '0'); $('targetRsl').value = ''; }
+            else { P.targetRsl = parseFloat(raw); saveP('targetRsl'); lsSet('targetRslSet', '1'); }
+            applyTargetDefault(); updateRslViews();
+        });
+        // Target RSL counts as "default" until the user enters one (stored on this phone only)
+        function applyTargetDefault() {
+            const isDefault = lsGet('targetRslSet', '0') !== '1';
+            document.body.classList.toggle('tgt-default', isDefault);
+        }
+        applyTargetDefault();
         $('tiltOffset').addEventListener('change', () => { P.tiltOffset = numOr($('tiltOffset').value, 0); saveP('tiltOffset'); });
         $('declMode').addEventListener('change', () => { P.declMode = $('declMode').value; saveP('declMode'); renderParams(); recalc(); });
         $('declManual').addEventListener('change', () => { P.declManual = numOr($('declManual').value, 0); saveP('declManual'); recalc(); });
@@ -1532,7 +1568,7 @@ body.demo .demo-tag { display: inline-block; }
         const suggested = { az: null, el: null };
         const dirCentroids = { az: null, el: null };
         let curPoint = null;
-        const MAX_SAMPLES = 800;
+        const MAX_SAMPLES = 6000;   // ~20 min of readings at 200 ms; older readings are dropped
         const DIR_SPEED_MIN = 0.05;                     // deg/s below which a point counts as "still"
 
         function zeroOptical() {
@@ -1603,7 +1639,15 @@ body.demo .demo-tag { display: inline-block; }
             return { x: a[key], dir: v > DIR_SPEED_MIN ? 1 : (v < -DIR_SPEED_MIN ? -1 : 0), az: a.az, el: a.el };
         }
         function pointsFor(arr, delay, key) {
-            return arr.map(s => { const p = sampleAt(s.t, delay, key); return { x: p.x, y: s.rsl, dir: p.dir, az: p.az, el: p.el }; });
+            return arr.map(s => {
+                const p = s.frozen || sampleAt(s.t, delay, key);
+                return { x: p[key], y: s.rsl, dir: p.dir, az: p.az, el: p.el };
+            });
+        }
+        function freezeOldSamples(cutoff) {
+            for (const k of ['az', 'el']) for (const s of samplesBy[k]) {
+                if (!s.frozen && s.t - rslDelayMs < cutoff) s.frozen = sampleAt(s.t, rslDelayMs, k);
+            }
         }
         function yRange(arr) {
             let lo = -100, hi = 0;
@@ -1925,7 +1969,7 @@ body.demo .demo-tag { display: inline-block; }
         }
 
         // ===================== BUILD INFO =====================
-        const APP_BUILD = '2026-11-25';
+        const APP_BUILD = '2026-12-17c';
         (() => {
             const m = /Chrome\/([\d.]+)/.exec(navigator.userAgent);
             $('buildInfo').innerText = `App build ${APP_BUILD} · WebView ${m ? m[1] : 'unknown'}`;
